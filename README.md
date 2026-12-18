@@ -2,7 +2,7 @@
 
 一个停靠在 Windows 主屏顶部的本地任务清单。Rust 直接调用 Win32，使用系统输入框、菜单和托盘。程序无需联网，空闲时等待窗口消息。
 
-[下载 Windows x64 版](https://github.com/FClannad/DeskEdge/releases/latest) · 双击 `DeskEdge.exe` 即可启动，无需安装。首次运行清单为空。发布版未做代码签名。
+[下载 Windows x64 版](https://github.com/FClannad/LightDeskEdge/releases/latest) · 双击 `DeskEdge.exe` 即可启动，无需安装。首次运行清单为空。发布版未做代码签名。
 
 ![收起时显示分组和剩余数量](docs/tab.png)
 
