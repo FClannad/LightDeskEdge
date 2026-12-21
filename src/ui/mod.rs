@@ -20,6 +20,7 @@ use windows_sys::{
         },
     },
 };
+mod actions;
 mod menu;
 mod paint;
 use paint::Art;
@@ -36,6 +37,8 @@ const WIDTH: i32 = 364;
 const TOP: i32 = 58;
 const ROW: i32 = 42;
 const LIMIT: usize = 7;
+const PLAY_X: i32 = 276;
+const MOVE_X: i32 = 308;
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
@@ -52,6 +55,7 @@ unsafe fn alert(s: &str) {
 enum Mode {
     Add,
     Edit(usize),
+    Link(usize),
     Group(bool),
 }
 #[derive(Clone, Copy)]
@@ -76,6 +80,7 @@ struct App {
     hotkey: bool,
     taskbar: u32,
     undo: Option<List>,
+    tip_text: Vec<u16>,
 }
 // Native controls can synchronously call back into the parent during a resize or a menu.
 thread_local! {
@@ -260,8 +265,9 @@ impl App {
         true
     }
     unsafe fn text(&self) -> String {
-        let mut buf = [0; 513];
-        let n = GetWindowTextW(self.edit, buf.as_mut_ptr(), 513);
+        let len = GetWindowTextLengthW(self.edit) + 1;
+        let mut buf = vec![0; len as usize];
+        let n = GetWindowTextW(self.edit, buf.as_mut_ptr(), len);
         String::from_utf16_lossy(&buf[..n as usize])
     }
     unsafe fn start(&mut self, mode: Mode) {
@@ -279,6 +285,7 @@ impl App {
         self.mode = mode;
         let s = match mode {
             Mode::Edit(i) => &self.list.tasks()[i].title,
+            Mode::Link(i) => self.list.tasks()[i].link.as_deref().unwrap_or(""),
             Mode::Group(false) => &self.list.groups[self.list.active].name,
             _ => "",
         };
@@ -299,16 +306,17 @@ impl App {
         let before = self.list.clone();
         match self.mode {
             Mode::Add => {
-                self.list.items().insert(
-                    0,
-                    Task {
-                        title: s.into(),
-                        done: false,
-                    },
-                );
+                self.list.items().insert(0, Task::from_input(s));
                 self.offset = 0;
             }
             Mode::Edit(i) => self.list.items()[i].title = s.into(),
+            Mode::Link(i) => {
+                if let Err(e) = self.list.items()[i].set_link(s) {
+                    alert(e);
+                    SetFocus(self.edit);
+                    return;
+                }
+            }
             Mode::Group(new) => {
                 if let Err(e) = self.list.rename(new, s) {
                     alert(e);
@@ -345,6 +353,14 @@ impl App {
                 SetTimer(self.hwnd, HOVER, self.list.delay, None);
             }
             return;
+        }
+        if self.mode == Mode::Add && self.drag.is_none() && (66..MOVE_X).contains(&x) {
+            if let Some(i) = self.row(y) {
+                let task = &self.list.tasks()[i];
+                if task.link.is_some() || (x >= PLAY_X && task.script.is_some()) {
+                    SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+                }
+            }
         }
         if self.hot != (x, y) {
             let old = self.hot;
@@ -415,9 +431,11 @@ impl App {
                     t.done = !t.done;
                     self.changed(before);
                 }
-                308.. => {
+                MOVE_X.. => {
                     self.menu(Some(i), true);
                 }
+                PLAY_X.. if self.list.tasks()[i].script.is_some() => self.run_script(i),
+                _ if self.list.tasks()[i].link.is_some() => self.open_link(i),
                 _ => self.start(Mode::Edit(i)),
             }
         }
@@ -534,6 +552,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
         let y = ((l >> 16) as i16 as i32) * 96 / a.art.dpi;
         match m {
             WM_PAINT => a.paint(),
+            WM_NOTIFY if a.action_tip(l) => return true,
             WM_MOUSEMOVE => a.mouse(x, y),
             WM_MOUSELEAVE | CHECK_LEAVE => a.check_leave(),
             WM_TIMER => a.timer(w),
@@ -665,7 +684,7 @@ pub fn run() {
             return;
         }
         SendMessageW(edit, WM_SETFONT, art.normal as usize, 0);
-        SendMessageW(edit, EM_SETLIMITTEXT, 512, 0);
+        SendMessageW(edit, EM_SETLIMITTEXT, 32767, 0);
         SetWindowSubclass(edit, Some(edit_proc), 1, hwnd as usize);
         let hotkey =
             RegisterHotKey(hwnd, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, b'Q' as u32) != 0;
@@ -686,6 +705,7 @@ pub fn run() {
             hotkey,
             taskbar: RegisterWindowMessageW(w!("TaskbarCreated")),
             undo: None,
+            tip_text: Vec::new(),
         };
         app.tray(NIM_ADD);
         app.layout();

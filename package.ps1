@@ -1,12 +1,19 @@
 $ErrorActionPreference = 'Stop'
 Push-Location -LiteralPath $PSScriptRoot
-$previousFlags = $env:RUSTFLAGS
+$previousFlags = $env:CARGO_ENCODED_RUSTFLAGS
 try {
     $hostInfo = rustc -vV
     if ($hostInfo -notcontains 'host: x86_64-pc-windows-gnu') {
         throw 'This packaging script needs the x86_64-pc-windows-gnu Rust toolchain.'
     }
-    $env:RUSTFLAGS = '-C link-self-contained=yes'
+    # Keep local absolute paths out of panic locations, including dependencies.
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+    $env:CARGO_ENCODED_RUSTFLAGS = @(
+        '-C', 'link-self-contained=yes',
+        "--remap-path-prefix=$HOME=/home",
+        "--remap-path-prefix=$PSScriptRoot=/deskedge",
+        "--remap-path-prefix=$cargoHome=/cargo"
+    ) -join [char]31
     cargo test --locked
     if ($LASTEXITCODE -ne 0) { throw 'Tests failed.' }
     $resource = Join-Path $PSScriptRoot 'target\deskedge.res'
@@ -22,6 +29,6 @@ try {
     Copy-Item -LiteralPath 'assets\LICENSE-Lucide.txt' -Destination dist
     Get-FileHash -LiteralPath 'dist\DeskEdge.exe' -Algorithm SHA256
 } finally {
-    $env:RUSTFLAGS = $previousFlags
+    $env:CARGO_ENCODED_RUSTFLAGS = $previousFlags
     Pop-Location
 }

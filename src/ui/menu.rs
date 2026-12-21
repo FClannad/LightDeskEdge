@@ -92,6 +92,7 @@ impl App {
             false,
         );
         if self.mode == Mode::Add {
+            item(m, 8, "从脚本新建任务…", false);
             let groups = CreatePopupMenu();
             self.groups(groups, false);
             sub(m, "分组管理", groups);
@@ -134,14 +135,28 @@ impl App {
         KillTimer(self.hwnd, LEAVE);
         let row = row.filter(|_| self.mode == Mode::Add);
         let m = CreatePopupMenu();
-        if row.is_some() {
+        if let Some(i) = row {
             if self.list.groups.len() == 1 {
                 quick = false;
             }
             if quick {
                 self.groups(m, true)
             } else {
-                item(m, 20, "编辑任务", false);
+                let task = &self.list.tasks()[i];
+                item(m, 20, "编辑标题", false);
+                if task.link.is_some() {
+                    item(m, 24, "编辑链接…", false);
+                    item(m, 25, "移除链接", false);
+                } else {
+                    item(m, 24, "添加链接…", false);
+                }
+                if task.script.is_some() {
+                    item(m, 26, "更换脚本…", false);
+                    item(m, 27, "解除脚本关联", false);
+                } else {
+                    item(m, 26, "关联脚本…", false);
+                }
+                sep(m);
                 if self.list.groups.len() > 1 {
                     let groups = CreatePopupMenu();
                     self.groups(groups, true);
@@ -226,12 +241,28 @@ impl App {
                 }
                 return;
             }
+            8 => {
+                let Some(path) = self.choose_script() else {
+                    return;
+                };
+                let title = path.file_name().unwrap().to_string_lossy().into_owned();
+                self.list.items().insert(
+                    0,
+                    Task {
+                        title,
+                        script: Some(path),
+                        ..Task::default()
+                    },
+                );
+                self.offset = 0;
+                self.open(false);
+            }
             10 | 11 => return self.start(Mode::Group(id == 10)),
             12 => {
                 self.list.groups.remove(self.list.active);
                 self.list.active = 0;
             }
-            20..=23 => {
+            20..=27 => {
                 let Some(i) = row else { return };
                 match id {
                     20 => return self.start(Mode::Edit(i)),
@@ -243,9 +274,19 @@ impl App {
                         self.list.reorder(i, self.list.tasks().len() - 1);
                         self.offset = self.list.tasks().len().saturating_sub(LIMIT);
                     }
-                    _ => {
+                    23 => {
                         self.list.items().remove(i);
                     }
+                    24 => return self.start(Mode::Link(i)),
+                    25 => self.list.items()[i].link = None,
+                    26 => {
+                        let Some(path) = self.choose_script() else {
+                            return;
+                        };
+                        self.list.items()[i].script = Some(path);
+                    }
+                    27 => self.list.items()[i].script = None,
+                    _ => return,
                 }
             }
             100..=119 => {

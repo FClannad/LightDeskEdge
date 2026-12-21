@@ -1,6 +1,7 @@
 use super::*;
 use windows_sys::Win32::UI::Controls::{
-    TOOLTIPS_CLASSW, TTF_SUBCLASS, TTM_ADDTOOLW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
+    NMHDR, NMTTDISPINFOW, TOOLTIPS_CLASSW, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH,
+    TTN_GETDISPINFOW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
 };
 
 fn rgb(c: u32) -> u32 {
@@ -14,6 +15,7 @@ const MINT: u32 = 0xe4f4ef;
 const DARK: u32 = 0x213b37;
 const MUTED: u32 = 0x627570;
 const LINE: u32 = 0xe6eeeb;
+const LINK: u32 = 0x1766ad;
 const WHITE: u32 = 0xffffff;
 
 pub(super) struct Art {
@@ -63,7 +65,7 @@ impl Art {
         })*}}
         load!(
             "app", "pin", "active", "fold", "menu", "plus", "ok", "box", "done", "drag", "move",
-            "logo", "down", "empty"
+            "logo", "down", "empty", "link", "play"
         );
         Self {
             dpi,
@@ -176,6 +178,50 @@ impl App {
             };
             SendMessageW(tip, TTM_ADDTOOLW, 0, &tool as *const _ as isize);
         }
+        SendMessageW(tip, TTM_SETMAXTIPWIDTH, 0, self.px(380) as isize);
+        for slot in 0..LIMIT {
+            let top = TOP + slot as i32 * ROW;
+            for (part, left, right) in [(0, 66, PLAY_X), (1, PLAY_X, MOVE_X)] {
+                let tool = TTTOOLINFOW {
+                    cbSize: size_of::<TTTOOLINFOW>() as u32,
+                    hwnd: self.hwnd,
+                    uId: 1 + slot * 2 + part,
+                    uFlags: TTF_SUBCLASS,
+                    rect: RECT {
+                        left: self.px(left),
+                        right: self.px(right),
+                        top: self.px(top),
+                        bottom: self.px(top + ROW),
+                    },
+                    // LPSTR_TEXTCALLBACKW: resolve the visible task after scroll or reorder.
+                    lpszText: -1isize as *mut u16,
+                    ..Default::default()
+                };
+                SendMessageW(tip, TTM_ADDTOOLW, 0, &tool as *const _ as isize);
+            }
+        }
+    }
+    pub(super) unsafe fn action_tip(&mut self, l: isize) -> bool {
+        let Some(header) = (l as *const NMHDR).as_ref() else {
+            return false;
+        };
+        if header.code != TTN_GETDISPINFOW || !(1..=LIMIT * 2).contains(&header.idFrom) {
+            return false;
+        }
+        let part = header.idFrom - 1;
+        let Some(task) = self.list.tasks().get(self.offset + part / 2) else {
+            return false;
+        };
+        if self.mode != Mode::Add || !self.opened {
+            return false;
+        }
+        self.tip_text = match (&task.script, &task.link) {
+            (Some(path), _) if part % 2 == 1 => wide(&format!("运行脚本：{}", path.display())),
+            (_, Some(url)) => wide(url),
+            _ => return false,
+        };
+        (*(l as *mut NMTTDISPINFOW)).lpszText = self.tip_text.as_mut_ptr();
+        true
     }
     pub(super) unsafe fn paint(&self) {
         let mut ps = PAINTSTRUCT::default();
@@ -255,9 +301,10 @@ impl App {
             let label = match self.mode {
                 Mode::Group(true) => "新建分组",
                 Mode::Group(false) => "重命名分组",
+                Mode::Link(_) => "任务链接 (HTTP/HTTPS)",
                 _ => "编辑任务",
             };
-            c.text(label, c.rect(20, 14, 180, 32), a.bold, GREEN, DT_LEFT);
+            c.text(label, c.rect(20, 14, 232, 32), a.bold, GREEN, DT_LEFT);
         }
         for (x, s) in [
             (266, "menu"),
@@ -286,18 +333,35 @@ impl App {
         for (i, t) in tasks.iter().enumerate().skip(self.offset).take(LIMIT) {
             let y = TOP + (i - self.offset) as i32 * ROW;
             let hover = self.row(self.hot.1) == Some(i);
-            if self.mode == Mode::Edit(i) || self.drag.is_some_and(|d| d.to == i) {
+            if matches!(self.mode, Mode::Edit(j) | Mode::Link(j) if j == i)
+                || self.drag.is_some_and(|d| d.to == i)
+            {
                 c.round(10, y + 1, 344, 40, MINT)
             } else if hover {
                 c.round(10, y + 1, 344, 40, 0xf4f8f7)
             }
             c.icon("drag", 15, y + 13, 16);
             c.icon(if t.done { "done" } else { "box" }, 39, y + 11, 20);
+            let mut right = MOVE_X;
+            if t.script.is_some() {
+                right = PLAY_X;
+                c.icon("play", PLAY_X + 7, y + 12, 18);
+            }
+            if t.link.is_some() {
+                right -= 26;
+                c.icon("link", right + 4, y + 13, 16);
+            }
             c.text(
                 &t.title,
-                c.rect(69, y, 241, ROW),
+                c.rect(69, y, right - 69, ROW),
                 if t.done { a.strike } else { a.normal },
-                if t.done { 0x83938f } else { DARK },
+                if t.done {
+                    0x83938f
+                } else if t.link.is_some() {
+                    LINK
+                } else {
+                    DARK
+                },
                 DT_LEFT,
             );
             if self.list.groups.len() > 1 {
