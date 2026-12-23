@@ -1,4 +1,4 @@
-use crate::model::{List, Task};
+use crate::model::{local_date, List, Task, Theme};
 use std::{
     cell::RefCell,
     mem::size_of,
@@ -12,7 +12,7 @@ use windows_sys::{
         Graphics::Gdi::*,
         System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
         UI::{
-            Controls::{EM_SETLIMITTEXT, EM_SETSEL, WM_MOUSELEAVE},
+            Controls::{EM_SETLIMITTEXT, EM_SETSEL, TTM_ACTIVATE, WM_MOUSELEAVE},
             HiDpi::*,
             Input::KeyboardAndMouse::*,
             Shell::*,
@@ -23,7 +23,9 @@ use windows_sys::{
 mod actions;
 mod menu;
 mod paint;
+mod theme;
 use paint::Art;
+use theme::{colors, rgb};
 
 const CLASS: *const u16 = w!("DeskEdge.List.1");
 const TITLE: *const u16 = w!("桌边清单");
@@ -34,11 +36,21 @@ const HOVER: usize = 1;
 const LEAVE: usize = 2;
 const SLIDE: usize = 3;
 const WIDTH: i32 = 364;
-const TOP: i32 = 58;
-const ROW: i32 = 42;
+const TOP: i32 = 63;
+const ROW: i32 = 39;
 const LIMIT: usize = 7;
-const PLAY_X: i32 = 276;
-const MOVE_X: i32 = 308;
+const DRAG_END: i32 = 20;
+const TITLE_X: i32 = 49;
+const LINK_X: i32 = 248;
+const PLAY_X: i32 = 282;
+const MOVE_X: i32 = 320;
+const THEME_END: i32 = 44;
+const GROUP_END: i32 = 180;
+const MENU_X: i32 = 258;
+const PIN_X: i32 = 290;
+const FOLD_X: i32 = 322;
+const HEADER: i32 = 49;
+const DAILY_RESET: usize = 4;
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
@@ -80,6 +92,7 @@ struct App {
     hotkey: bool,
     taskbar: u32,
     undo: Option<List>,
+    tooltip: HWND,
     tip_text: Vec<u16>,
 }
 // Native controls can synchronously call back into the parent during a resize or a menu.
@@ -94,7 +107,7 @@ impl App {
         self.art.px(n)
     }
     fn height(&self) -> i32 {
-        TOP + ROW * (self.list.tasks().len().clamp(2, LIMIT) as i32) + 68
+        TOP + ROW * (self.list.tasks().len().clamp(2, LIMIT) as i32) + 63
     }
     fn row(&self, y: i32) -> Option<usize> {
         if y < TOP {
@@ -131,7 +144,7 @@ impl App {
             height,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
-        let r = self.px(14);
+        let r = self.px(if self.opened { 24 } else { 16 });
         let region = CreateRoundRectRgn(0, -r, width + 1, height + 1, r, r);
         if SetWindowRgn(self.hwnd, region, 1) == 0 {
             DeleteObject(region);
@@ -139,10 +152,10 @@ impl App {
         if self.opened && self.slide == 0 {
             MoveWindow(
                 self.edit,
-                self.px(28),
-                self.px(self.height() - 47),
-                self.px(270),
-                self.px(23),
+                self.px(51),
+                self.px(self.height() - 43),
+                self.px(248),
+                self.px(19),
                 1,
             );
             ShowWindow(self.edit, SW_SHOWNA);
@@ -156,6 +169,7 @@ impl App {
         KillTimer(self.hwnd, LEAVE);
         if !self.opened {
             self.opened = true;
+            SendMessageW(self.tooltip, TTM_ACTIVATE, 1, 0);
             let mut animate = 0i32;
             SystemParametersInfoW(
                 SPI_GETCLIENTAREAANIMATION,
@@ -181,6 +195,7 @@ impl App {
     unsafe fn fold(&mut self) {
         self.pinned = false;
         self.opened = false;
+        SendMessageW(self.tooltip, TTM_ACTIVATE, 0, 0);
         self.slide = 0;
         self.hot = (-1, -1);
         self.drag = None;
@@ -247,8 +262,22 @@ impl App {
                     self.fold()
                 }
             }
+            DAILY_RESET => self.reset_daily(),
             _ => {}
         }
+    }
+    unsafe fn reset_daily(&mut self) {
+        if self.list.reset_daily(local_date()) == 0 {
+            return;
+        }
+        self.undo = None;
+        if let Err(e) = self.list.save(&self.path) {
+            alert(&format!("每日重置后无法保存清单。\n{e}"));
+        }
+        self.layout();
+    }
+    unsafe fn check_date(&mut self) {
+        self.reset_daily();
     }
     unsafe fn changed(&mut self, before: List) -> bool {
         if let Err(e) = self.list.save(&self.path) {
@@ -354,10 +383,13 @@ impl App {
             }
             return;
         }
-        if self.mode == Mode::Add && self.drag.is_none() && (66..MOVE_X).contains(&x) {
+        if self.mode == Mode::Add && self.drag.is_none() {
             if let Some(i) = self.row(y) {
                 let task = &self.list.tasks()[i];
-                if task.link.is_some() || (x >= PLAY_X && task.script.is_some()) {
+                if (task.link.is_some()
+                    && ((TITLE_X..LINK_X).contains(&x) || (LINK_X..PLAY_X).contains(&x)))
+                    || ((PLAY_X..MOVE_X).contains(&x) && task.script.is_some())
+                {
                     SetCursor(LoadCursorW(null_mut(), IDC_HAND));
                 }
             }
@@ -371,7 +403,7 @@ impl App {
                     self.drag = Some(drag);
                 }
             }
-            if self.row(old.1) != self.row(y) || old.1 < 54 || y < 54 {
+            if self.row(old.1) != self.row(y) || old.1 < HEADER || y < HEADER {
                 self.refresh();
             }
         }
@@ -384,17 +416,25 @@ impl App {
         if self.slide > 0 {
             return;
         }
-        if y < 54 && x >= 325 {
+        if y < HEADER && x >= FOLD_X {
             self.fold();
             return;
         }
-        if y < 54 && x >= 293 {
+        if y < HEADER && x >= PIN_X {
             self.pinned = !self.pinned;
             self.refresh();
             return;
         }
-        if y >= self.height() - 58 && y < self.height() - 10 {
-            if x >= 306 {
+        if y < HEADER && x < THEME_END {
+            self.set_theme(if colors().dark {
+                Theme::Light
+            } else {
+                Theme::Dark
+            });
+            return;
+        }
+        if y >= self.height() - 53 && y < self.height() - 15 {
+            if x >= 306 && GetWindowTextLengthW(self.edit) > 0 {
                 self.submit()
             } else {
                 SetFocus(self.edit);
@@ -402,7 +442,7 @@ impl App {
             return;
         }
         SetFocus(self.hwnd);
-        if y < 54 && x >= 258 {
+        if y < HEADER && x >= MENU_X {
             self.menu(None, false);
             return;
         }
@@ -410,31 +450,29 @@ impl App {
             SetFocus(self.edit);
             return;
         }
-        if y < 54 {
-            if x >= 217 {
+        if y < HEADER {
+            if x < GROUP_END {
                 self.menu(None, true);
-            } else {
-                let idx = if x < 115 { 0 } else { self.list.active.max(1) };
-                if idx < self.list.groups.len() && idx != self.list.active {
-                    self.switch(idx);
-                }
             }
         } else if let Some(i) = self.row(y) {
             match x {
-                ..=36 => {
+                ..DRAG_END => {
                     self.drag = Some(Drag { from: i, to: i });
                     SetCapture(self.hwnd);
                 }
-                37..=65 => {
+                DRAG_END..TITLE_X => {
                     let before = self.list.clone();
                     let t = &mut self.list.items()[i];
-                    t.done = !t.done;
+                    t.set_done(!t.done, local_date());
                     self.changed(before);
                 }
-                MOVE_X.. => {
+                MOVE_X.. if self.list.groups.len() > 1 => {
                     self.menu(Some(i), true);
                 }
-                PLAY_X.. if self.list.tasks()[i].script.is_some() => self.run_script(i),
+                MOVE_X.. => (),
+                TITLE_X..LINK_X if self.list.tasks()[i].link.is_some() => self.open_link(i),
+                LINK_X..PLAY_X if self.list.tasks()[i].link.is_some() => self.open_link(i),
+                PLAY_X..MOVE_X if self.list.tasks()[i].script.is_some() => self.run_script(i),
                 _ if self.list.tasks()[i].link.is_some() => self.open_link(i),
                 _ => self.start(Mode::Edit(i)),
             }
@@ -488,7 +526,7 @@ unsafe extern "system" fn edit_proc(
             let mut r = RECT::default();
             GetClientRect(h, &mut r);
             let old = SelectObject(dc, SendMessageW(h, WM_GETFONT, 0, 0) as HFONT);
-            SetTextColor(dc, 0x89978a);
+            SetTextColor(dc, rgb(colors().muted));
             SetBkMode(dc, TRANSPARENT as i32);
             DrawTextW(
                 dc,
@@ -537,9 +575,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
         return 0;
     }
     if m == WM_CTLCOLOREDIT {
-        SetTextColor(w as HDC, paint::ink());
-        SetBkColor(w as HDC, 0xffffff);
-        return GetStockObject(WHITE_BRUSH) as isize;
+        let p = colors();
+        SetTextColor(w as HDC, rgb(p.ink));
+        SetBkColor(w as HDC, rgb(p.surface));
+        SetDCBrushColor(w as HDC, rgb(p.surface));
+        return GetStockObject(DC_BRUSH) as isize;
     }
     let handled = APP.with(|cell| {
         let Ok(mut guard) = cell.try_borrow_mut() else {
@@ -583,7 +623,17 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
                 a.refresh();
             }
             WM_HOTKEY | SHOW => a.open(true),
-            WM_DISPLAYCHANGE | WM_SETTINGCHANGE => a.layout(),
+            WM_DISPLAYCHANGE => a.layout(),
+            WM_TIMECHANGE => a.check_date(),
+            WM_POWERBROADCAST if w as u32 == PBT_APMRESUMEAUTOMATIC => a.check_date(),
+            WM_SETTINGCHANGE | WM_THEMECHANGED => {
+                if a.list.theme == Theme::System {
+                    a.apply_theme();
+                }
+                if m == WM_SETTINGCHANGE {
+                    a.layout();
+                }
+            }
             WM_COMMAND => {
                 if w >> 16 == EN_CHANGE as usize {
                     a.refresh();
@@ -636,6 +686,12 @@ pub fn run() {
                 return;
             }
         };
+        let mut list = list;
+        if list.reset_daily(local_date()) > 0 {
+            if let Err(e) = list.save(&path) {
+                alert(&format!("每日重置后无法保存清单。\n{e}"));
+            }
+        }
         let art = Art::new();
         let module = GetModuleHandleW(null());
         let class = WNDCLASSW {
@@ -705,11 +761,15 @@ pub fn run() {
             hotkey,
             taskbar: RegisterWindowMessageW(w!("TaskbarCreated")),
             undo: None,
+            tooltip: null_mut(),
             tip_text: Vec::new(),
         };
+        app.apply_theme();
+        SetTimer(hwnd, DAILY_RESET, 60_000, None);
         app.tray(NIM_ADD);
         app.layout();
-        app.tips();
+        app.tooltip = app.tips();
+        SendMessageW(app.tooltip, TTM_ACTIVATE, 0, 0);
         APP.with(|c| c.replace(Some(app)));
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {

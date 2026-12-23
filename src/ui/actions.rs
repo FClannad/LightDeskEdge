@@ -107,17 +107,22 @@ impl App {
             alert("网址无效，请右键任务编辑链接。");
             return;
         }
-        if ShellExecuteW(
-            self.hwnd,
-            w!("open"),
-            wide(url).as_ptr(),
-            null(),
-            null(),
-            SW_SHOWNORMAL,
-        ) as isize
-            <= 32
-        {
-            alert("无法打开链接，请检查网址和默认浏览器设置。");
+        let message_url = url;
+        let url = wide(url);
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOASYNC,
+            hwnd: self.hwnd,
+            lpVerb: w!("open"),
+            lpFile: url.as_ptr(),
+            nShow: SW_SHOWNORMAL,
+            ..Default::default()
+        };
+        if ShellExecuteExW(&mut info) == 0 {
+            let error = io::Error::last_os_error();
+            alert(&format!(
+                "无法打开链接，请检查默认浏览器或网址。\n{message_url}\n{error}"
+            ));
         }
     }
 

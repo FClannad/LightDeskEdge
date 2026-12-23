@@ -4,27 +4,13 @@ use windows_sys::Win32::UI::Controls::{
     TTN_GETDISPINFOW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
 };
 
-fn rgb(c: u32) -> u32 {
-    c.swap_bytes() >> 8
-}
-pub(super) fn ink() -> u32 {
-    rgb(0x213b37)
-}
-const GREEN: u32 = 0x10735f;
-const MINT: u32 = 0xe4f4ef;
-const DARK: u32 = 0x213b37;
-const MUTED: u32 = 0x627570;
-const LINE: u32 = 0xe6eeeb;
-const LINK: u32 = 0x1766ad;
-const WHITE: u32 = 0xffffff;
-
 pub(super) struct Art {
     pub dpi: i32,
     pub normal: HFONT,
     bold: HFONT,
     strike: HFONT,
     small: HFONT,
-    icons: Vec<(&'static str, HICON)>,
+    icons: Vec<(&'static str, HICON, HICON)>,
 }
 impl Art {
     pub fn px(&self, n: i32) -> i32 {
@@ -34,7 +20,7 @@ impl Art {
         self.icons
             .iter()
             .find(|i| i.0 == s)
-            .map_or(null_mut(), |i| i.1)
+            .map_or(null_mut(), |i| if colors().dark { i.2 } else { i.1 })
     }
     pub unsafe fn new() -> Self {
         let dpi = GetDpiForSystem() as i32;
@@ -56,23 +42,35 @@ impl Art {
                 w!("Microsoft YaHei UI"),
             )
         };
-        let mut icons = Vec::new();
-        macro_rules! load {($($s:literal),*)=>{$({
-            let data=include_bytes!(concat!("../../assets/",$s,".png"));
-            let size=if $s=="app"{32}else if $s=="empty"{26}else{18};
-            let n=(size*dpi+48)/96;
-            icons.push(($s,CreateIconFromResourceEx(data.as_ptr(),data.len() as u32,1,0x30000,n,n,0)));
-        })*}}
+        let load_png = |data: &[u8], size: i32| {
+            let n = (size * dpi + 48) / 96;
+            CreateIconFromResourceEx(data.as_ptr(), data.len() as u32, 1, 0x30000, n, n, 0)
+        };
+        let app = load_png(include_bytes!("../../assets/app.png"), 32);
+        let mut icons = vec![
+            ("app", app, app),
+            (
+                "theme",
+                load_png(include_bytes!("../../assets/sun.png"), 20),
+                load_png(include_bytes!("../../assets/moon.png"), 20),
+            ),
+        ];
+        macro_rules! load {($($s:literal => $size:literal),*)=>{$(
+            icons.push(($s,
+                load_png(include_bytes!(concat!("../../assets/",$s,".png")), $size),
+                load_png(include_bytes!(concat!("../../assets/night-",$s,".png")), $size)));
+        )*}}
         load!(
-            "app", "pin", "active", "fold", "menu", "plus", "ok", "box", "done", "drag", "move",
-            "logo", "down", "empty", "link", "play"
+            "pin" => 17, "active" => 17, "fold" => 17, "menu" => 17,
+            "plus" => 17, "send" => 16, "box" => 18, "done" => 18, "drag" => 13,
+            "move" => 16, "down" => 14, "empty" => 24, "link" => 14, "play" => 19
         );
         Self {
             dpi,
-            normal: font(15, false, false),
-            bold: font(14, true, false),
-            strike: font(15, false, true),
-            small: font(13, false, false),
+            normal: font(13, false, false),
+            bold: font(16, true, false),
+            strike: font(13, false, true),
+            small: font(12, false, false),
             icons,
         }
     }
@@ -83,8 +81,11 @@ impl Drop for Art {
             for f in [self.normal, self.bold, self.strike, self.small] {
                 DeleteObject(f);
             }
-            for (_, h) in &self.icons {
+            for (_, h, dark) in &self.icons {
                 DestroyIcon(*h);
+                if h != dark {
+                    DestroyIcon(*dark);
+                }
             }
         }
     }
@@ -109,7 +110,7 @@ impl Canvas<'_> {
     }
     unsafe fn round(&self, x: i32, y: i32, w: i32, h: i32, c: u32) {
         let r = self.rect(x, y, w, h);
-        let n = self.art.px(12);
+        let n = self.art.px(12.min(w).min(h));
         SetDCBrushColor(self.dc, rgb(c));
         RoundRect(self.dc, r.left, r.top, r.right + 1, r.bottom + 1, n, n);
     }
@@ -139,9 +140,85 @@ impl Canvas<'_> {
             DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX | align,
         );
     }
+    unsafe fn width(&self, s: &str, font: HFONT) -> i32 {
+        SelectObject(self.dc, font);
+        let mut size = SIZE::default();
+        let text = wide(s);
+        GetTextExtentPoint32W(self.dc, text.as_ptr(), text.len() as i32 - 1, &mut size);
+        (size.cx * 96 + self.art.dpi - 1) / self.art.dpi
+    }
+
+    unsafe fn progress(&self, done: usize, total: usize) {
+        let p = colors();
+        let width = WIDTH - 38;
+        if (1..=20).contains(&total) {
+            for i in 0..total as i32 {
+                let left = i * (width + 4) / total as i32;
+                let right = (i + 1) * (width + 4) / total as i32 - 4;
+                self.round(
+                    19 + left,
+                    51,
+                    right - left,
+                    3,
+                    if i < done as i32 { p.accent } else { p.line },
+                );
+            }
+        } else {
+            self.round(19, 51, width, 3, p.line);
+            if done > 0 {
+                self.round(
+                    19,
+                    51,
+                    (width as usize * done / total).max(1) as i32,
+                    3,
+                    p.accent,
+                );
+            }
+        }
+    }
+
+    unsafe fn ring(&self, done: usize, total: usize) {
+        let p = colors();
+        let r = self.rect(11, 6, 15, 15);
+        SetDCBrushColor(
+            self.dc,
+            rgb(if done == total && total > 0 {
+                p.accent
+            } else {
+                p.line
+            }),
+        );
+        Ellipse(self.dc, r.left, r.top, r.right, r.bottom);
+        if done > 0 && done < total {
+            let angle = std::f64::consts::TAU * done as f64 / total as f64;
+            let x = (r.left + r.right) / 2;
+            let y = (r.top + r.bottom) / 2;
+            SetDCBrushColor(self.dc, rgb(p.accent));
+            Pie(
+                self.dc,
+                r.left,
+                r.top,
+                r.right,
+                r.bottom,
+                x + (angle.sin() * 10000.0) as i32,
+                y - (angle.cos() * 10000.0) as i32,
+                x,
+                r.top,
+            );
+        }
+        let inset = self.art.px(2);
+        SetDCBrushColor(self.dc, rgb(p.paper));
+        Ellipse(
+            self.dc,
+            r.left + inset,
+            r.top + inset,
+            r.right - inset,
+            r.bottom - inset,
+        );
+    }
 }
 impl App {
-    pub(super) unsafe fn tips(&self) {
+    pub(super) unsafe fn tips(&self) -> HWND {
         let tip = CreateWindowExW(
             WS_EX_TOPMOST,
             TOOLTIPS_CLASSW,
@@ -156,22 +233,23 @@ impl App {
             GetModuleHandleW(null()),
             null(),
         );
-        for (x, s) in [
-            (218, w!("切换或管理分组")),
-            (258, w!("设置与更多操作")),
-            (293, w!("固定或取消固定")),
-            (325, w!("收起清单")),
+        for (x, end, s) in [
+            (8, THEME_END, w!("切换浅色 / 深色")),
+            (THEME_END, GROUP_END, w!("切换或管理分组")),
+            (MENU_X, PIN_X, w!("设置与更多操作")),
+            (PIN_X, FOLD_X, w!("固定或取消固定")),
+            (FOLD_X, WIDTH, w!("收起清单")),
         ] {
             let tool = TTTOOLINFOW {
                 cbSize: size_of::<TTTOOLINFOW>() as u32,
                 hwnd: self.hwnd,
-                uId: x as usize,
+                uId: 1000 + x as usize,
                 uFlags: TTF_SUBCLASS,
                 rect: RECT {
                     left: self.px(x),
-                    right: self.px(x + 32),
-                    top: self.px(10),
-                    bottom: self.px(49),
+                    right: self.px(end),
+                    top: self.px(6),
+                    bottom: self.px(HEADER),
                 },
                 lpszText: s.cast_mut(),
                 ..Default::default()
@@ -181,11 +259,17 @@ impl App {
         SendMessageW(tip, TTM_SETMAXTIPWIDTH, 0, self.px(380) as isize);
         for slot in 0..LIMIT {
             let top = TOP + slot as i32 * ROW;
-            for (part, left, right) in [(0, 66, PLAY_X), (1, PLAY_X, MOVE_X)] {
+            for (part, left, right) in [
+                (0, TITLE_X, LINK_X),
+                (1, LINK_X, PLAY_X),
+                (4, PLAY_X, MOVE_X),
+                (2, MOVE_X, WIDTH),
+                (3, 0, DRAG_END),
+            ] {
                 let tool = TTTOOLINFOW {
                     cbSize: size_of::<TTTOOLINFOW>() as u32,
                     hwnd: self.hwnd,
-                    uId: 1 + slot * 2 + part,
+                    uId: 1 + slot * 5 + part,
                     uFlags: TTF_SUBCLASS,
                     rect: RECT {
                         left: self.px(left),
@@ -200,24 +284,27 @@ impl App {
                 SendMessageW(tip, TTM_ADDTOOLW, 0, &tool as *const _ as isize);
             }
         }
+        tip
     }
     pub(super) unsafe fn action_tip(&mut self, l: isize) -> bool {
         let Some(header) = (l as *const NMHDR).as_ref() else {
             return false;
         };
-        if header.code != TTN_GETDISPINFOW || !(1..=LIMIT * 2).contains(&header.idFrom) {
+        if header.code != TTN_GETDISPINFOW || !(1..=LIMIT * 5).contains(&header.idFrom) {
             return false;
         }
         let part = header.idFrom - 1;
-        let Some(task) = self.list.tasks().get(self.offset + part / 2) else {
+        let Some(task) = self.list.tasks().get(self.offset + part / 5) else {
             return false;
         };
         if self.mode != Mode::Add || !self.opened {
             return false;
         }
-        self.tip_text = match (&task.script, &task.link) {
-            (Some(path), _) if part % 2 == 1 => wide(&format!("运行脚本：{}", path.display())),
-            (_, Some(url)) => wide(url),
+        self.tip_text = match (part % 5, &task.script, &task.link) {
+            (3, _, _) => wide("拖动排序"),
+            (2, _, _) if self.list.groups.len() > 1 => wide("移动到其他分组"),
+            (4, Some(path), _) => wide(&format!("运行脚本：{}", path.display())),
+            (0 | 1, _, Some(url)) => wide(url),
             _ => return false,
         };
         (*(l as *mut NMTTDISPINFOW)).lpszText = self.tip_text.as_mut_ptr();
@@ -237,26 +324,30 @@ impl App {
         let c = Canvas { dc, art: &self.art };
         if self.opened {
             self.draw_panel(&c)
+        } else if self.list.compact {
+            c.fill(0, 0, 104, 4, colors().accent);
         } else {
-            c.fill(0, 0, 134, 27, 0x146d5d);
-            if !self.list.compact {
-                c.icon("logo", 12, 5, 17);
-                let i = self.list.active;
-                c.text(
-                    &self.list.groups[i].name,
-                    c.rect(35, 0, 51, 26),
-                    self.art.small,
-                    WHITE,
-                    DT_LEFT,
-                );
-                c.text(
-                    &format!("{} 项", self.list.count(i)),
-                    c.rect(83, 0, 41, 26),
-                    self.art.small,
-                    WHITE,
-                    DT_RIGHT,
-                );
-            }
+            let p = colors();
+            let i = self.list.active;
+            let left = self.list.count(i);
+            let total = self.list.tasks().len();
+            c.fill(0, 0, 134, 27, p.border);
+            c.round(1, -8, 132, 34, p.paper);
+            c.ring(total - left, total);
+            let name = &self.list.groups[i].name;
+            let count = format!(" · {left} 项");
+            let w = c
+                .width(name, self.art.small)
+                .min((82 - c.width(&count, self.art.small)).max(24));
+            c.text(name, c.rect(33, 0, w, 26), self.art.small, p.ink, DT_LEFT);
+            c.text(
+                &count,
+                c.rect(33 + w, 0, 82 - w, 26),
+                self.art.small,
+                p.ink,
+                DT_LEFT,
+            );
+            c.icon("down", 112, 6, 14);
         }
         BitBlt(target, 0, 0, r.right, r.bottom, dc, 0, 0, SRCCOPY);
         SelectObject(dc, old);
@@ -267,36 +358,45 @@ impl App {
     unsafe fn draw_panel(&self, c: &Canvas) {
         let h = self.height();
         let a = &self.art;
+        let p = colors();
         let active = self.list.active;
-        c.fill(0, 0, WIDTH, h, 0xcdded9);
-        c.round(1, 0, WIDTH - 2, h - 1, WHITE);
-        c.fill(0, 0, WIDTH, 3, GREEN);
+        let tasks = self.list.tasks();
+        let remaining = self.list.count(active);
+        c.fill(0, 0, WIDTH, h, p.border);
+        SetDCBrushColor(c.dc, rgb(p.paper));
+        let radius = self.px(22);
+        RoundRect(
+            c.dc,
+            self.px(1),
+            -radius,
+            self.px(WIDTH - 1) + 1,
+            self.px(h - 1) + 1,
+            radius,
+            radius,
+        );
+        if (0..HEADER).contains(&self.hot.1) && (0..THEME_END).contains(&self.hot.0) {
+            c.round(10, 11, 32, 30, p.surface);
+        }
+        c.icon("theme", 16, 16, 20);
         if self.mode == Mode::Add {
-            for (slot, i) in [0, active.max(1)].into_iter().enumerate() {
-                if i >= self.list.groups.len() {
-                    continue;
-                }
-                let x = 14 + slot as i32 * 101;
-                if active == i {
-                    c.round(x, 14, 96, 32, MINT);
-                }
-                let color = if active == i { GREEN } else { MUTED };
-                c.text(
-                    &self.list.groups[i].name,
-                    c.rect(x + 9, 14, 55, 32),
-                    a.bold,
-                    color,
-                    DT_LEFT,
-                );
-                c.text(
-                    &self.list.count(i).to_string(),
-                    c.rect(x + 63, 14, 24, 32),
-                    a.small,
-                    color,
-                    DT_RIGHT,
-                );
-            }
-            c.icon("down", 223, 21, 18);
+            let name = &self.list.groups[active].name;
+            let w = c.width(name, a.bold).min(GROUP_END - THEME_END - 22);
+            c.text(name, c.rect(THEME_END, 10, w, 32), a.bold, p.ink, DT_LEFT);
+            c.icon("down", THEME_END + w + 5, 19, 14);
+            let count = if tasks.is_empty() {
+                String::new()
+            } else if remaining == 0 {
+                "全部完成".to_string()
+            } else {
+                format!("还剩 {remaining} 项")
+            };
+            c.text(
+                &count,
+                c.rect(GROUP_END, 11, MENU_X - GROUP_END - 4, 30),
+                a.small,
+                p.muted,
+                DT_RIGHT,
+            );
         } else {
             let label = match self.mode {
                 Mode::Group(true) => "新建分组",
@@ -304,98 +404,105 @@ impl App {
                 Mode::Link(_) => "任务链接 (HTTP/HTTPS)",
                 _ => "编辑任务",
             };
-            c.text(label, c.rect(20, 14, 232, 32), a.bold, GREEN, DT_LEFT);
+            c.text(
+                label,
+                c.rect(THEME_END, 10, MENU_X - THEME_END, 32),
+                a.bold,
+                p.ink,
+                DT_LEFT,
+            );
         }
         for (x, s) in [
-            (266, "menu"),
-            (299, if self.pinned { "active" } else { "pin" }),
-            (332, "fold"),
+            (MENU_X, "menu"),
+            (PIN_X, if self.pinned { "active" } else { "pin" }),
+            (FOLD_X, "fold"),
         ] {
             if s == "active" {
-                c.round(x - 6, 15, 30, 30, MINT);
-            } else if (x - 6..x + 24).contains(&self.hot.0) && self.hot.1 < 48 {
-                c.round(x - 6, 15, 30, 30, 0xf0f5f3);
+                c.round(x + 1, 11, 30, 30, p.selected);
+            } else if (x..x + 32).contains(&self.hot.0) && self.hot.1 < HEADER {
+                c.round(x + 1, 11, 30, 30, p.surface);
             }
-            c.icon(s, x, 21, 18);
+            c.icon(s, x + 8, 18, 17);
         }
-        c.fill(16, 55, 332, 1, LINE);
-        let tasks = self.list.tasks();
+        c.progress(tasks.len() - remaining, tasks.len());
         if tasks.is_empty() {
-            c.icon("empty", 169, 71, 26);
+            c.icon("empty", 170, 74, 24);
             c.text(
                 "暂无任务",
                 c.rect(0, 101, WIDTH, 27),
                 a.small,
-                MUTED,
+                p.muted,
                 DT_CENTER,
             );
         }
         for (i, t) in tasks.iter().enumerate().skip(self.offset).take(LIMIT) {
             let y = TOP + (i - self.offset) as i32 * ROW;
-            let hover = self.row(self.hot.1) == Some(i);
+            let hover = self.mode == Mode::Add && self.row(self.hot.1) == Some(i);
             if matches!(self.mode, Mode::Edit(j) | Mode::Link(j) if j == i)
                 || self.drag.is_some_and(|d| d.to == i)
             {
-                c.round(10, y + 1, 344, 40, MINT)
+                c.round(6, y + 1, WIDTH - 12, ROW - 2, p.selected)
             } else if hover {
-                c.round(10, y + 1, 344, 40, 0xf4f8f7)
+                c.round(6, y + 1, WIDTH - 12, ROW - 2, p.surface)
             }
-            c.icon("drag", 15, y + 13, 16);
-            c.icon(if t.done { "done" } else { "box" }, 39, y + 11, 20);
-            let mut right = MOVE_X;
+            if hover {
+                c.icon("drag", 6, y + 13, 13);
+                if self.list.groups.len() > 1 {
+                    c.icon("move", MOVE_X + 8, y + 11, 16);
+                }
+            }
+            c.icon(if t.done { "done" } else { "box" }, 23, y + 10, 18);
+            let right = if t.link.is_some() {
+                LINK_X - 20
+            } else if t.script.is_some() {
+                PLAY_X - 4
+            } else {
+                MOVE_X - 4
+            };
             if t.script.is_some() {
-                right = PLAY_X;
-                c.icon("play", PLAY_X + 7, y + 12, 18);
+                c.icon("play", PLAY_X + 6, y + 10, 19);
             }
+            let font = if t.done { a.strike } else { a.normal };
             if t.link.is_some() {
-                right -= 26;
-                c.icon("link", right + 4, y + 13, 16);
+                c.icon("link", LINK_X + 7, y + 12, 14);
             }
             c.text(
                 &t.title,
-                c.rect(69, y, right - 69, ROW),
-                if t.done { a.strike } else { a.normal },
-                if t.done {
-                    0x83938f
-                } else if t.link.is_some() {
-                    LINK
-                } else {
-                    DARK
-                },
+                c.rect(TITLE_X, y, right - TITLE_X, ROW),
+                font,
+                if t.done { p.muted } else { p.ink },
                 DT_LEFT,
             );
-            if self.list.groups.len() > 1 {
-                c.icon("move", 320, y + 12, 18);
-            }
-            if i + 1 < tasks.len() {
-                c.fill(39, y + ROW - 1, 304, 1, LINE);
-            }
         }
         if tasks.len() > LIMIT {
             let len = (ROW * LIMIT as i32 * LIMIT as i32 / tasks.len() as i32).max(16);
             let y = TOP
                 + ((ROW * LIMIT as i32 - len) as usize * self.offset / (tasks.len() - LIMIT))
                     as i32;
-            c.fill(356, y, 3, len, 0xc8d8d4);
+            c.fill(358, y, 3, len, p.scroll);
         }
+        let focused = GetFocus() == self.edit;
         c.round(
-            16,
-            h - 58,
-            332,
-            42,
-            if GetFocus() == self.edit {
-                GREEN
-            } else {
-                0xd2dfdb
-            },
+            15,
+            h - 53,
+            334,
+            38,
+            if focused { p.accent } else { p.surface },
         );
-        c.round(17, h - 57, 330, 40, WHITE);
-        c.round(310, h - 53, 32, 32, GREEN);
+        c.round(16, h - 52, 332, 36, p.surface);
         c.icon(
-            if self.mode == Mode::Add { "plus" } else { "ok" },
-            317,
-            h - 46,
-            18,
+            if matches!(self.mode, Mode::Link(_)) {
+                "link"
+            } else {
+                "plus"
+            },
+            26,
+            h - 42,
+            17,
         );
+        if GetWindowTextLengthW(self.edit) > 0 {
+            c.round(314, h - 48, 28, 28, p.accent);
+            c.icon("send", 320, h - 42, 16);
+        }
     }
 }

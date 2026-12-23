@@ -1,4 +1,5 @@
 use super::*;
+use crate::model::{local_date, Task};
 use windows_sys::Win32::System::Registry::*;
 
 const RUN: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
@@ -99,11 +100,20 @@ impl App {
             if self.undo.is_some() {
                 item(m, 2, "撤销上一步", false);
             }
-            if self.list.tasks().iter().any(|t| t.done) {
+            if self.list.tasks().iter().any(Task::can_clear) {
                 item(m, 3, "清除本组已完成任务", false);
             }
         }
         sep(m);
+        let theme = CreatePopupMenu();
+        for (id, label, value) in [
+            (230, "跟随系统", Theme::System),
+            (231, "浅色", Theme::Light),
+            (232, "深色（夜间模式）", Theme::Dark),
+        ] {
+            item(theme, id, label, self.list.theme == value);
+        }
+        sub(m, "外观", theme);
         let position = CreatePopupMenu();
         for (i, label) in ["顶部靠左", "顶部居中", "顶部靠右"].iter().enumerate() {
             item(
@@ -131,6 +141,7 @@ impl App {
         item(m, 7, "退出桌边清单", false);
     }
     pub(super) unsafe fn menu(&mut self, row: Option<usize>, mut quick: bool) {
+        self.check_date();
         self.cancel_hover();
         KillTimer(self.hwnd, LEAVE);
         let row = row.filter(|_| self.mode == Mode::Add);
@@ -143,6 +154,9 @@ impl App {
                 self.groups(m, true)
             } else {
                 let task = &self.list.tasks()[i];
+                if task.link.is_some() {
+                    item(m, 29, "打开链接", false);
+                }
                 item(m, 20, "编辑标题", false);
                 if task.link.is_some() {
                     item(m, 24, "编辑链接…", false);
@@ -156,6 +170,7 @@ impl App {
                 } else {
                     item(m, 26, "关联脚本…", false);
                 }
+                item(m, 28, "每天自动重置", task.daily_reset);
                 sep(m);
                 if self.list.groups.len() > 1 {
                     let groups = CreatePopupMenu();
@@ -201,14 +216,14 @@ impl App {
             3 => {
                 if MessageBoxW(
                     self.hwnd,
-                    w!("清除当前分组内的已完成任务？"),
+                    w!("清除当前分组内的已完成任务？每天自动重置的任务将保留。"),
                     TITLE,
                     MB_OKCANCEL | MB_DEFBUTTON2,
                 ) != IDOK
                 {
                     return;
                 }
-                self.list.items().retain(|t| !t.done);
+                self.list.items().retain(|t| !t.can_clear());
             }
             4 => self.list.compact = !self.list.compact,
             5 => return toggle_startup(),
@@ -262,7 +277,7 @@ impl App {
                 self.list.groups.remove(self.list.active);
                 self.list.active = 0;
             }
-            20..=27 => {
+            20..=29 => {
                 let Some(i) = row else { return };
                 match id {
                     20 => return self.start(Mode::Edit(i)),
@@ -286,6 +301,11 @@ impl App {
                         self.list.items()[i].script = Some(path);
                     }
                     27 => self.list.items()[i].script = None,
+                    28 => {
+                        let task = &mut self.list.items()[i];
+                        task.set_daily_reset(!task.daily_reset, local_date());
+                    }
+                    29 => return self.open_link(i),
                     _ => return,
                 }
             }
@@ -299,6 +319,9 @@ impl App {
             200..=202 => self.list.position = (id - 200) as u32 * 50,
             210..=214 => self.list.delay = HOVERS[id - 210],
             220..=223 => self.list.leave = LEAVES[id - 220],
+            230 => return self.set_theme(Theme::System),
+            231 => return self.set_theme(Theme::Light),
+            232 => return self.set_theme(Theme::Dark),
             _ => return,
         }
         self.changed(before);

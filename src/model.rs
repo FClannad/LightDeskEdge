@@ -9,6 +9,7 @@ use windows_sys::Win32::Networking::WinHttp::{WinHttpCrackUrl, URL_COMPONENTS};
 use windows_sys::Win32::Storage::FileSystem::{
     MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
 };
+use windows_sys::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::GetLocalTime};
 
 #[derive(Serialize, Deserialize, Default, Clone, PartialEq, Debug)]
 pub struct Task {
@@ -18,6 +19,20 @@ pub struct Task {
     pub link: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub daily_reset: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_date: Option<u32>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+pub fn local_date() -> u32 {
+    let mut date = SYSTEMTIME::default();
+    unsafe { GetLocalTime(&mut date) };
+    date.wYear as u32 * 10_000 + date.wMonth as u32 * 100 + date.wDay as u32
 }
 
 pub fn web_link(s: &str) -> bool {
@@ -42,6 +57,29 @@ pub fn web_link(s: &str) -> bool {
 }
 
 impl Task {
+    pub fn set_done(&mut self, done: bool, today: u32) {
+        self.done = done;
+        self.done_date = (done && self.daily_reset).then_some(today);
+    }
+
+    pub fn set_daily_reset(&mut self, enabled: bool, today: u32) {
+        self.daily_reset = enabled;
+        self.set_done(self.done, today);
+    }
+
+    pub fn can_clear(&self) -> bool {
+        self.done && !self.daily_reset
+    }
+
+    fn reset_daily(&mut self, today: u32) -> bool {
+        if self.daily_reset && self.done && self.done_date < Some(today) {
+            self.set_done(false, today);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn from_input(input: &str) -> Self {
         let input = input.trim();
         let (title, tail) = input
@@ -78,6 +116,15 @@ pub struct Group {
     pub tasks: Vec<Task>,
 }
 
+#[derive(Serialize, Deserialize, Default, Clone, Copy, PartialEq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct List {
     pub groups: Vec<Group>,
@@ -86,6 +133,8 @@ pub struct List {
     pub leave: u32,
     pub position: u32,
     pub compact: bool,
+    #[serde(default)]
+    pub theme: Theme,
 }
 
 impl Default for List {
@@ -102,10 +151,19 @@ impl Default for List {
             leave: 450,
             position: 50,
             compact: false,
+            theme: Theme::System,
         }
     }
 }
 impl List {
+    pub fn reset_daily(&mut self, today: u32) -> usize {
+        let mut reset = 0;
+        for task in self.groups.iter_mut().flat_map(|group| &mut group.tasks) {
+            reset += task.reset_daily(today) as usize;
+        }
+        reset
+    }
+
     pub fn tasks(&self) -> &[Task] {
         &self.groups[self.active].tasks
     }
@@ -203,12 +261,109 @@ impl List {
 mod tests {
     use super::*;
     #[test]
+    fn existing_lists_follow_windows_until_overridden() {
+        let mut json = serde_json::to_value(List::default()).unwrap();
+        json.as_object_mut().unwrap().remove("theme");
+        let mut list: List = serde_json::from_value(json).unwrap();
+        assert_eq!(list.theme, Theme::System);
+        for theme in [Theme::Dark, Theme::Light, Theme::System] {
+            list.theme = theme;
+            let saved = serde_json::to_vec(&list).unwrap();
+            assert_eq!(serde_json::from_slice::<List>(&saved).unwrap(), list);
+        }
+    }
+    #[test]
     fn old_tasks_stay_plain() {
         let old = r#"{"title":"https://example.org","done":false}"#;
         let task: Task = serde_json::from_str(old).unwrap();
         assert_eq!(task.link, None);
         assert_eq!(task.script, None);
         assert_eq!(serde_json::to_string(&task).unwrap(), old);
+    }
+
+    #[test]
+    fn daily_reset_is_per_task_and_uses_the_local_completion_date() {
+        const TODAY: u32 = 2026_1223;
+        let mut list = List::default();
+        list.items().extend([
+            Task {
+                title: "daily".into(),
+                daily_reset: true,
+                ..Task::default()
+            },
+            Task {
+                title: "ordinary".into(),
+                ..Task::default()
+            },
+        ]);
+
+        list.items()[0].set_done(true, TODAY);
+        list.items()[1].set_done(true, TODAY);
+        assert_eq!(list.items()[0].done_date, Some(TODAY));
+        assert_eq!(list.reset_daily(TODAY), 0);
+        assert_eq!(list.reset_daily(TODAY + 1), 1);
+        assert!(!list.items()[0].done);
+        assert_eq!(list.items()[0].done_date, None);
+        assert!(list.items()[1].done);
+    }
+
+    #[test]
+    fn enabling_daily_reset_starts_tracking_from_today_and_disabling_keeps_completion() {
+        const TODAY: u32 = 2026_1223;
+        let mut task = Task {
+            title: "complete before enabling".into(),
+            done: true,
+            ..Task::default()
+        };
+        task.set_daily_reset(true, TODAY);
+        assert!(task.daily_reset);
+        assert_eq!(task.done_date, Some(TODAY));
+        assert!(!task.reset_daily(TODAY));
+
+        task.set_daily_reset(false, TODAY);
+        assert!(!task.daily_reset);
+        assert_eq!(task.done_date, None);
+        assert!(task.done);
+    }
+
+    #[test]
+    fn saved_daily_tasks_reset_after_reloading_on_a_new_date() {
+        const TODAY: u32 = 2026_1223;
+        let mut list = List::default();
+        list.items().push(Task {
+            title: "daily".into(),
+            done: true,
+            daily_reset: true,
+            done_date: Some(TODAY),
+            ..Task::default()
+        });
+        let saved = serde_json::to_vec(&list).unwrap();
+        let mut loaded: List = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(loaded.reset_daily(TODAY), 0);
+        assert_eq!(loaded.reset_daily(TODAY + 1), 1);
+        assert!(!loaded.tasks()[0].done);
+    }
+
+    #[test]
+    fn daily_tasks_survive_cleanup_moves_and_missed_days() {
+        let mut list = List::default();
+        let mut task = Task::from_input("报告 https://example.org");
+        task.script = Some(r"C:\Tools\report.cmd".into());
+        task.set_daily_reset(true, 20261231);
+        task.set_done(true, 20261231);
+        assert!(!task.can_clear());
+        list.items().extend([task.clone(), task.clone()]);
+        list.transfer(0, 1);
+        assert_eq!(list.reset_daily(20261230), 0);
+        assert_eq!(list.reset_daily(20270102), 2);
+        task.set_done(false, 20270102);
+        for group in &list.groups {
+            assert_eq!(group.tasks[0], task);
+        }
+        assert_eq!(list.reset_daily(20270102), 0);
+        task.set_done(true, 20270102);
+        task.set_daily_reset(false, 20270102);
+        assert!(task.can_clear());
     }
     #[test]
     fn quick_links_and_edits() {
@@ -281,6 +436,7 @@ mod tests {
             done: true,
             link: Some("https://example.com/文档".into()),
             script: Some(r"C:\脚本\每日 备份.cmd".into()),
+            ..Task::default()
         });
         l.save(&p).unwrap();
         assert_eq!(l, List::load(&p).unwrap());
