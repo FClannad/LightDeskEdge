@@ -193,6 +193,19 @@ impl App {
         }
     }
     unsafe fn fold(&mut self) {
+        self.fold_panel();
+        let previous = PREVIOUS.get();
+        if GetForegroundWindow() == self.hwnd
+            && previous != self.hwnd
+            && IsWindowVisible(previous) != 0
+        {
+            SetForegroundWindow(previous);
+        }
+    }
+    unsafe fn fold_after_external(&mut self) {
+        self.fold_panel();
+    }
+    unsafe fn fold_panel(&mut self) {
         self.pinned = false;
         self.opened = false;
         SendMessageW(self.tooltip, TTM_ACTIVATE, 0, 0);
@@ -206,13 +219,6 @@ impl App {
             SetFocus(self.hwnd);
         }
         self.layout();
-        let previous = PREVIOUS.get();
-        if GetForegroundWindow() == self.hwnd
-            && previous != self.hwnd
-            && IsWindowVisible(previous) != 0
-        {
-            SetForegroundWindow(previous);
-        }
     }
     unsafe fn cancel_hover(&mut self) {
         self.waiting = false;

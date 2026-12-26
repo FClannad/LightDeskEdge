@@ -99,7 +99,7 @@ impl App {
         Some(path)
     }
 
-    pub(super) unsafe fn open_link(&self, i: usize) {
+    pub(super) unsafe fn open_link(&mut self, i: usize) {
         let Some(url) = &self.list.tasks()[i].link else {
             return;
         };
@@ -123,6 +123,8 @@ impl App {
             alert(&format!(
                 "无法打开链接，请检查默认浏览器或网址。\n{message_url}\n{error}"
             ));
+        } else {
+            self.fold_after_external();
         }
     }
 
