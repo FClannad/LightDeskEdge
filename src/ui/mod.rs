@@ -32,6 +32,7 @@ const TITLE: *const u16 = w!("桌边清单");
 const TRAY: u32 = WM_APP + 1;
 const SHOW: u32 = WM_APP + 2;
 const CHECK_LEAVE: u32 = WM_APP + 3;
+const OPEN_LINK: u32 = WM_APP + 4;
 const HOVER: usize = 1;
 const LEAVE: usize = 2;
 const SLIDE: usize = 3;
@@ -94,6 +95,7 @@ struct App {
     undo: Option<List>,
     tooltip: HWND,
     tip_text: Vec<u16>,
+    pending_link: Option<String>,
 }
 // Native controls can synchronously call back into the parent during a resize or a menu.
 thread_local! {
@@ -115,6 +117,19 @@ impl App {
         }
         let i = ((y - TOP) / ROW) as usize;
         (i < LIMIT && i + self.offset < self.list.tasks().len()).then_some(i + self.offset)
+    }
+    fn link_at(&self, x: i32, y: i32) -> Option<usize> {
+        if !self.opened || self.drag.is_some() || y >= self.height() - self.slide {
+            return None;
+        }
+        let i = self.row(y)?;
+        let task = &self.list.tasks()[i];
+        let end = if task.script.is_some() {
+            PLAY_X
+        } else {
+            MOVE_X
+        };
+        (task.link.is_some() && (TITLE_X..end).contains(&x)).then_some(i)
     }
     unsafe fn refresh(&self) {
         InvalidateRect(self.hwnd, null(), 0);
@@ -389,16 +404,14 @@ impl App {
             }
             return;
         }
-        if self.mode == Mode::Add && self.drag.is_none() {
-            if let Some(i) = self.row(y) {
-                let task = &self.list.tasks()[i];
-                if (task.link.is_some()
-                    && ((TITLE_X..LINK_X).contains(&x) || (LINK_X..PLAY_X).contains(&x)))
-                    || ((PLAY_X..MOVE_X).contains(&x) && task.script.is_some())
-                {
-                    SetCursor(LoadCursorW(null_mut(), IDC_HAND));
-                }
-            }
+        let over_script = self.mode == Mode::Add
+            && self.drag.is_none()
+            && (PLAY_X..MOVE_X).contains(&x)
+            && self
+                .row(y)
+                .is_some_and(|i| self.list.tasks()[i].script.is_some());
+        if self.link_at(x, y).is_some() || over_script {
+            SetCursor(LoadCursorW(null_mut(), IDC_HAND));
         }
         if self.hot != (x, y) {
             let old = self.hot;
@@ -417,6 +430,11 @@ impl App {
     unsafe fn click(&mut self, x: i32, y: i32) {
         if !self.opened {
             self.open(true);
+            return;
+        }
+        // Rows stay in place during the reveal. Opening a saved link never edits the draft.
+        if let Some(i) = self.link_at(x, y) {
+            self.open_link(i);
             return;
         }
         if self.slide > 0 {
@@ -476,10 +494,7 @@ impl App {
                     self.menu(Some(i), true);
                 }
                 MOVE_X.. => (),
-                TITLE_X..LINK_X if self.list.tasks()[i].link.is_some() => self.open_link(i),
-                LINK_X..PLAY_X if self.list.tasks()[i].link.is_some() => self.open_link(i),
                 PLAY_X..MOVE_X if self.list.tasks()[i].script.is_some() => self.run_script(i),
-                _ if self.list.tasks()[i].link.is_some() => self.open_link(i),
                 _ => self.start(Mode::Edit(i)),
             }
         }
@@ -603,6 +618,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
             WM_MOUSELEAVE | CHECK_LEAVE => a.check_leave(),
             WM_TIMER => a.timer(w),
             WM_LBUTTONDOWN => a.click(x, y),
+            OPEN_LINK => a.launch_pending_link(),
             WM_LBUTTONUP => {
                 if let Some(d) = a.drag.take() {
                     ReleaseCapture();
@@ -769,6 +785,7 @@ pub fn run() {
             undo: None,
             tooltip: null_mut(),
             tip_text: Vec::new(),
+            pending_link: None,
         };
         app.apply_theme();
         SetTimer(hwnd, DAILY_RESET, 60_000, None);
@@ -805,5 +822,90 @@ pub fn run() {
         UnregisterHotKey(hwnd, 1);
         DestroyWindow(hwnd);
         CloseHandle(guard);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn panel() -> App {
+        let mut list = List::default();
+        let mut task = Task::from_input("Example https://example.org/docs");
+        task.done = true;
+        task.script = Some(r"C:\Tools\report.cmd".into());
+        list.items()
+            .extend([Task::default(), task, Task::default()]);
+        App {
+            hwnd: null_mut(),
+            edit: null_mut(),
+            art: unsafe { Art::new() },
+            list,
+            path: PathBuf::new(),
+            mode: Mode::Add,
+            opened: true,
+            pinned: false,
+            offset: 1,
+            drag: None,
+            hot: (-1, -1),
+            slide: 0,
+            waiting: false,
+            hotkey: false,
+            taskbar: 0,
+            undo: None,
+            tooltip: null_mut(),
+            tip_text: Vec::new(),
+            pending_link: None,
+        }
+    }
+
+    #[test]
+    fn visible_link_opens_during_reveal_and_preserves_edits() {
+        let mut app = panel();
+        let y = TOP + ROW / 2;
+        for (mode, slide, x) in [
+            (Mode::Add, app.height() - y - 1, TITLE_X),
+            (Mode::Edit(2), 0, LINK_X + 10),
+            (Mode::Link(1), 0, TITLE_X + 5),
+        ] {
+            app.mode = mode;
+            app.slide = slide;
+            // A null HWND posts to this test thread; never dispatch the browser request.
+            unsafe {
+                app.click(x, y);
+                let mut msg = MSG::default();
+                assert_ne!(
+                    PeekMessageW(&mut msg, null_mut(), OPEN_LINK, OPEN_LINK, PM_REMOVE),
+                    0
+                );
+            }
+            assert_eq!(
+                app.pending_link.take().as_deref(),
+                Some("https://example.org/docs")
+            );
+            assert!(app.mode == mode);
+            assert!(app.list.tasks()[1].done);
+        }
+    }
+
+    #[test]
+    fn link_does_not_cover_other_actions_or_hidden_rows() {
+        let mut app = panel();
+        let y = TOP + ROW / 2;
+        for x in [0, DRAG_END, TITLE_X - 1, PLAY_X, MOVE_X] {
+            assert_eq!(app.link_at(x, y), None);
+        }
+        assert_eq!(app.link_at(PLAY_X - 1, y), Some(1));
+        assert_eq!(app.link_at(TITLE_X, y + ROW), None);
+        app.list.items()[1].script = None;
+        assert_eq!(app.link_at(PLAY_X, y), Some(1));
+        app.slide = app.height() - y;
+        assert_eq!(app.link_at(TITLE_X, y), None);
+        app.slide = 0;
+        app.drag = Some(Drag { from: 1, to: 1 });
+        assert_eq!(app.link_at(TITLE_X, y), None);
+        app.drag = None;
+        app.opened = false;
+        assert_eq!(app.link_at(TITLE_X, y), None);
     }
 }

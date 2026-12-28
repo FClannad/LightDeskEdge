@@ -1,9 +1,74 @@
 use super::*;
 use crate::model::web_link;
 use std::{env, io, path::Path, process::Command};
+use windows::{
+    core::{Interface, BSTR, VARIANT},
+    Win32::{
+        System::Com::{
+            CoCreateInstance, CoInitializeEx, CoUninitialize, IDispatch, IServiceProvider,
+            CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
+        },
+        UI::Shell::{
+            IShellBrowser, IShellDispatch2, IShellFolderViewDual, IShellWindows,
+            SID_STopLevelBrowser, ShellWindows, SVGIO_BACKGROUND, SWC_DESKTOP, SWFO_NEEDDISPATCH,
+        },
+    },
+};
 use windows_sys::Win32::{
     System::SystemInformation::GetSystemDirectoryW, UI::Controls::Dialogs::*,
 };
+
+// Use Explorer's desktop dispatch so the browser handoff happens in the desktop session.
+unsafe fn desktop_shell() -> windows::core::Result<IShellDispatch2> {
+    let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
+    let empty = VARIANT::default();
+    let mut hwnd = 0;
+    let desktop =
+        windows.FindWindowSW(&empty, &empty, SWC_DESKTOP, &mut hwnd, SWFO_NEEDDISPATCH)?;
+    let services: IServiceProvider = desktop.cast()?;
+    let browser: IShellBrowser = services.QueryService(&SID_STopLevelBrowser)?;
+    let view = browser.QueryActiveShellView()?;
+    let item: IDispatch = view.GetItemObject(SVGIO_BACKGROUND)?;
+    let folder: IShellFolderViewDual = item.cast()?;
+    folder.Application()?.cast()
+}
+
+unsafe fn launch_url(hwnd: HWND, url: &str) -> io::Result<()> {
+    let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    let result = if let Ok(shell) = init.ok().and_then(|_| desktop_shell()) {
+        let empty = VARIANT::default();
+        shell
+            .ShellExecute(
+                &BSTR::from(url),
+                &empty,
+                &empty,
+                &VARIANT::from("open"),
+                &VARIANT::from(SW_SHOWNORMAL),
+            )
+            .map_err(io::Error::other)
+    } else {
+        // Fall back only if there was no desktop to dispatch to, never after handing off.
+        let url = wide(url);
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOASYNC,
+            hwnd,
+            lpVerb: w!("open"),
+            lpFile: url.as_ptr(),
+            nShow: SW_SHOWNORMAL,
+            ..Default::default()
+        };
+        if ShellExecuteExW(&mut info) == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    };
+    if init.is_ok() {
+        CoUninitialize();
+    }
+    result
+}
 
 fn script_type(path: &Path) -> Result<String, &'static str> {
     let ext = path
@@ -107,24 +172,25 @@ impl App {
             alert("网址无效，请右键任务编辑链接。");
             return;
         }
-        let message_url = url;
-        let url = wide(url);
-        let mut info = SHELLEXECUTEINFOW {
-            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_NOASYNC,
-            hwnd: self.hwnd,
-            lpVerb: w!("open"),
-            lpFile: url.as_ptr(),
-            nShow: SW_SHOWNORMAL,
-            ..Default::default()
+        // COM cannot call out during synchronous input. Capture the URL, not the row index.
+        if self.pending_link.is_none() {
+            if PostMessageW(self.hwnd, OPEN_LINK, 0, 0) == 0 {
+                alert(&format!("无法打开链接。\n{}", io::Error::last_os_error()));
+                return;
+            }
+            self.pending_link = Some(url.clone());
+        }
+    }
+
+    pub(super) unsafe fn launch_pending_link(&mut self) {
+        let Some(url) = self.pending_link.take() else {
+            return;
         };
-        if ShellExecuteExW(&mut info) == 0 {
-            let error = io::Error::last_os_error();
-            alert(&format!(
-                "无法打开链接，请检查默认浏览器或网址。\n{message_url}\n{error}"
-            ));
-        } else {
-            self.fold_after_external();
+        match launch_url(self.hwnd, &url) {
+            Ok(()) => self.fold_after_external(),
+            Err(error) => alert(&format!(
+                "无法打开链接，请检查默认浏览器或网址。\n{url}\n{error}"
+            )),
         }
     }
 

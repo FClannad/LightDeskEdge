@@ -297,14 +297,15 @@ impl App {
         let Some(task) = self.list.tasks().get(self.offset + part / 5) else {
             return false;
         };
-        if self.mode != Mode::Add || !self.opened {
+        if !self.opened {
             return false;
         }
         self.tip_text = match (part % 5, &task.script, &task.link) {
+            (0 | 1, _, Some(url)) | (4, None, Some(url)) => wide(url),
+            _ if self.mode != Mode::Add => return false,
             (3, _, _) => wide("拖动排序"),
             (2, _, _) if self.list.groups.len() > 1 => wide("移动到其他分组"),
             (4, Some(path), _) => wide(&format!("运行脚本：{}", path.display())),
-            (0 | 1, _, Some(url)) => wide(url),
             _ => return false,
         };
         (*(l as *mut NMTTDISPINFOW)).lpszText = self.tip_text.as_mut_ptr();
